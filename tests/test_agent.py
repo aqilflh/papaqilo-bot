@@ -6,6 +6,7 @@ message, the loop repeats, and the iteration cap is respected. No network.
 
 from __future__ import annotations
 
+import copy
 import json
 from dataclasses import dataclass, field, replace
 from typing import Any
@@ -14,7 +15,13 @@ from zoneinfo import ZoneInfo
 import pytest
 
 from app import db
-from app.agent import SYSTEM_PROMPT, Agent, run_and_store
+from app.agent import (
+    CLAIM_FALLBACK,
+    SYSTEM_PROMPT,
+    Agent,
+    _claims_write,
+    run_and_store,
+)
 
 OWNER = 100
 FRIEND = 200
@@ -78,7 +85,9 @@ class FakeCompletions:
         self.calls: list[dict[str, Any]] = []
 
     async def create(self, **kwargs: Any) -> FakeResponse:
-        self.calls.append(kwargs)
+        # Snapshot the request: the agent keeps appending to the same `messages`
+        # list, so storing the reference would show later turns' state.
+        self.calls.append(copy.deepcopy(kwargs))
         if not self.script:
             raise AssertionError("agent made more LLM calls than the script allows")
         return self.script.pop(0)
@@ -267,6 +276,107 @@ async def test_llm_error_is_reported_gracefully(conn):
     result = await agent.run(OWNER, "halo", owner=True)
     assert "tidak merespons" in result.text
     assert result.error is not None
+
+
+# --------------------------------------------------------------------------
+# the honesty guard: no "sudah dipasang" without a successful write
+# --------------------------------------------------------------------------
+
+def _reminder_call(call_id: str = "c_rem") -> FakeCall:
+    """A set_reminder call the real handler accepts (inside the 2-year horizon)."""
+    from datetime import UTC, datetime, timedelta
+
+    at = (datetime.now(UTC) + timedelta(days=1)).strftime("%Y-%m-%dT%H:%M")
+    return FakeCall(
+        id=call_id,
+        function=FakeFunction(
+            name="set_reminder",
+            arguments=json.dumps({"text": "Beli batre", "at": at}),
+        ),
+    )
+
+
+def test_claims_write_matches_confirmations_only():
+    assert _claims_write("Sudah dipasang: besok jam 9.")
+    assert _claims_write('Sudah kupasang pengingat "beli batre".')
+    assert _claims_write("Catatan tersimpan sebagai #7.")
+    assert _claims_write("Pengingatnya sudah dijadwalkan besok.")
+    # Honest negatives and questions must not count, or every retry costs money.
+    assert not _claims_write("Belum kusimpan, coba kirim ulang.")
+    assert not _claims_write("Tidak ada yang tersimpan.")
+    assert not _claims_write("Mau kupasang jam berapa?")
+    assert not _claims_write("Pengingat #43 sudah lewat.")
+    assert not _claims_write("Ada yang bisa kubantu?")
+
+
+async def test_claim_without_tool_forces_a_tool_call(conn):
+    # The Nov 2026 production failure: "ingetin jam 10 beli batre" answered with
+    # a confirmation although set_reminder was never called.
+    script = [
+        FakeResponse(FakeMessage(content='Sudah dipasang: hari ini jam 10:00 — "Beli batre".')),
+        FakeResponse(FakeMessage(content=None, tool_calls=[_reminder_call()])),
+        FakeResponse(FakeMessage(content='Pengingat sudah kupasang besok jam 10:00.')),
+    ]
+    agent = make_agent(script)
+    result = await agent.run(OWNER, "ingetin jam 10 beli batre", owner=True)
+
+    assert result.tool_calls == 1
+    assert result.text == 'Pengingat sudah kupasang besok jam 10:00.'
+
+    calls = agent.client.chat.completions.calls
+    assert len(calls) == 3
+    # The corrective turn must not let the model talk its way out again.
+    assert "tool_choice" not in calls[0]
+    assert calls[1]["tool_choice"] == "required"
+    # The claim and the correction travel together, in that order.
+    corrective = calls[1]["messages"]
+    assert corrective[-2]["content"].startswith("Sudah dipasang")
+    assert "Koreksi sistem" in corrective[-1]["content"]
+    # After the write succeeds the guard stands down.
+    assert "tool_choice" not in calls[2]
+
+
+async def test_claim_after_failed_write_is_retried(conn):
+    # A tool that ran but returned ERROR is not evidence, so the claim from
+    # Nov 11 (set_reminder rejected the time, bot still said "sudah dipasang")
+    # has to be corrected too.
+    bad_call = FakeCall(
+        id="c_bad", function=FakeFunction(name="set_reminder", arguments=json.dumps({"text": ""}))
+    )
+    script = [
+        FakeResponse(FakeMessage(content=None, tool_calls=[bad_call])),
+        FakeResponse(FakeMessage(content="Sudah dipasang: besok jam 10:00.")),
+        FakeResponse(FakeMessage(content=None, tool_calls=[_reminder_call()])),
+        FakeResponse(FakeMessage(content="Pengingat sudah kupasang besok jam 10:00.")),
+    ]
+    agent = make_agent(script)
+    result = await agent.run(OWNER, "ingetin jam 10 beli batre", owner=True)
+
+    assert result.tool_calls == 2
+    assert agent.client.chat.completions.calls[2]["tool_choice"] == "required"
+    assert result.text == "Pengingat sudah kupasang besok jam 10:00."
+
+
+async def test_repeated_claim_is_replaced_with_an_honest_reply(conn):
+    # If the model lies twice, the user gets the truth, not the lie.
+    script = [
+        FakeResponse(FakeMessage(content="Sudah dipasang: besok jam 10:00.")),
+        FakeResponse(FakeMessage(content="Sudah dipasang: besok jam 10:00.")),
+    ]
+    agent = make_agent(script)
+    result = await agent.run(OWNER, "ingetin jam 10 beli batre", owner=True)
+
+    assert result.text == CLAIM_FALLBACK
+    assert "sudah dipasang" not in result.text.lower()
+    assert len(agent.client.chat.completions.calls) == 2
+
+
+async def test_question_without_a_claim_is_not_retried(conn):
+    agent = make_agent([FakeResponse(FakeMessage(content="Mau kupasang jam berapa?"))])
+    result = await agent.run(OWNER, "ingetin beli batre", owner=True)
+
+    assert result.text == "Mau kupasang jam berapa?"
+    assert len(agent.client.chat.completions.calls) == 1
 
 
 # --------------------------------------------------------------------------

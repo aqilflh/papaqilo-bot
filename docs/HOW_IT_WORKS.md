@@ -42,6 +42,25 @@ handler, query berparameter, cron job.
 Ini kenapa teks "cuaca hari ini gimana" bisa menjadi dua HTTP request: sekali
 untuk minta tool, sekali lagi untuk jawaban akhir.
 
+### Penjaga "sudah dipasang"
+
+Model yang dipakai produksi (`deepseek-flash`, thinking mati) kadang menjawab
+"Sudah dipasang: besok jam 10" tanpa memanggil `set_reminder` sama sekali, dan
+kadang tetap bilang begitu padahal tool-nya baru mengembalikan error. Pengingatnya
+tidak pernah ada, tapi user menunggu. Karena itu `app/agent.py` mencatat tool
+tulis yang **berhasil** dalam satu giliran (`WRITE_TOOLS`). Kalau balasan
+mengklaim sebuah aksi ("sudah dipasang / tersimpan / dihapus / dijadwalkan / ...")
+sementara tidak ada tool tulis yang berhasil, balasan itu tidak dikirim:
+
+1. bot menambahkan pesan koreksi dan memanggil model sekali lagi dengan
+   `tool_choice="required"`, jadi model wajib memanggil tool dulu;
+2. kalau klaim palsunya terulang, user menerima kalimat jujur ("belum ada yang
+   kusimpan") alih-alih konfirmasi palsu.
+
+Keduanya tercatat di log sebagai `claim_without_tool` dan
+`claim_without_tool_blocked`. Negasi seperti "belum tersimpan" tidak dianggap
+klaim, jadi jawaban jujur tidak ikut diulang.
+
 ### Kenapa urutan pesan penting
 
 Prefix cache DeepSeek mencocokkan prefix request yang sama persis. Kalau
