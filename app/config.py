@@ -85,9 +85,9 @@ class Config:
     show_thinking: bool
     log_level: str
     google_maps_api_key: str = ""
-    # Local speech-to-text (faster-whisper). An empty STT_MODEL disables the
-    # voice-note handler, which is the escape hatch on a box without the RAM.
-    stt_model: str = "base"
+    # Local speech-to-text is disabled: STT_MODEL empty turns the voice-note
+    # handler off so the small VPS is not burdened by a Whisper model.
+    stt_model: str = ""
     stt_compute_type: str = "int8"
     stt_cpu_threads: int = 2
     stt_language: str = "id"
@@ -132,11 +132,8 @@ def load_config() -> Config:
         log_level=_str("LOG_LEVEL", "INFO").upper(),
         # Optional: without it, routes still work, only ETA is skipped.
         google_maps_api_key=_str("GOOGLE_MAPS_API_KEY", ""),
-        # Voice notes: a base int8 model is ~350 MB resident, which is why
-        # docker-compose raises the container limit to 1 GiB. Set STT_MODEL to
-        # empty to turn the feature off. "id" is forced as the default language:
-        # short command clips are too little audio for reliable auto-detect.
-        stt_model=_str("STT_MODEL", "base"),
+        # Voice notes: disabled on this VPS to save RAM (Whisper removed).
+        stt_model=_str("STT_MODEL", ""),
         stt_compute_type=_str("STT_COMPUTE_TYPE", "int8"),
         stt_cpu_threads=_int("STT_CPU_THREADS", 2),
         stt_language=_str("STT_LANGUAGE", "id"),
